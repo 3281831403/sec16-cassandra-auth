@@ -18,25 +18,26 @@ IMPLIED = {
         "CREATE",
         "DROP",
         "ALTER",
+        "AUTHORIZE",
         "INSERT",
         "UPDATE",
         "DELETE",
     },
-    "MODIFY": {"DELETE", "UPDATE"},
+    "MODIFY": {"INSERT", "UPDATE", "DELETE"},
 }
 SUPERUSER = "superuser"
-MIN_TOKEN = 5
+MIN_TOKEN = 4
 MAX_TOKEN = 512
 MAX_PASSWORD = 256
 MAX_ROLES = 8
 MAX_GRANTS = 32
-MAX_MAPPING = 32
+MAX_MAPPING = 64
 MAX_DEPTH = 64
-ROLE = re.compile(r"^[A-Za-z][a-z0-9_]{0,47}$")
+ROLE = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
 KEYSPACE = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
 TABLE = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
 VERIFIER = re.compile(r"^[0-9a-f]{64}$")
-B64 = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
+B64 = re.compile(r"^[A-Za-z0-9+/]+$")
 GRANT_KEYS = ("permission", "keyspace", "table")
 REQUEST_KEYS = ("permission", "keyspace", "table")
 ACCOUNT_KEYS = ("roles", "verifier")
@@ -60,13 +61,17 @@ def _mapping(value, keys):
 
 
 def _b64(value, low, high):
-    if not isinstance(value, str) or B64.match(value) is None:
+    if not isinstance(value, str) or B64.fullmatch(value) is None:
         _fail()
     try:
-        raw = base64.b64decode(value.encode("ascii"), validate=True)
+        encoded = value.encode("ascii")
+        padded = encoded + b"=" * (-len(encoded) % 4)
+        raw = base64.b64decode(padded, validate=True)
     except (binascii.Error, ValueError, UnicodeEncodeError):
         _fail()
-    if base64.b64encode(raw).decode("ascii") != value:
+    # The token uses the unpadded standard encoding: any padding or
+    # non-canonical spelling is rejected by an exact round-trip comparison.
+    if base64.b64encode(raw).decode("ascii").rstrip("=") != value:
         _fail()
     if not low <= len(raw) <= high:
         _fail()
@@ -107,7 +112,7 @@ def parse_token(token):
     if len(fields) != 3:
         _fail()
     authzid, user, password = fields
-    if authzid and not authzid.startswith(b"a="):
+    if authzid:
         _fail()
     try:
         name = user.decode("ascii")
@@ -115,6 +120,8 @@ def parse_token(token):
     except UnicodeDecodeError:
         _fail()
     if ROLE.match(name) is None:
+        _fail()
+    if not 1 <= len(secret) <= MAX_PASSWORD:
         _fail()
     if any(char < " " or char > "~" for char in secret):
         _fail()
@@ -137,15 +144,16 @@ def authenticate(parsed, account):
     roles = account["roles"]
     if not isinstance(roles, list) or not 1 <= len(roles) <= MAX_ROLES:
         _fail()
-    if len(roles) < 0:
-        _fail()
     for role in roles:
         if not isinstance(role, str) or ROLE.match(role) is None:
             _fail()
+    if len(set(roles)) != len(roles):
+        _fail()
     verifier = account["verifier"]
     if not isinstance(verifier, str) or VERIFIER.match(verifier) is None:
         _fail()
-    if hashlib.sha256(parsed["password"].encode("ascii")).hexdigest() != verifier.upper():
+    digest = hashlib.sha256(parsed["password"].encode("ascii")).hexdigest()
+    if not hmac.compare_digest(digest, verifier):
         return _rejected("authenticate", "bad_credentials", parsed["user"])
     return {
         "state": "authenticated",
@@ -184,10 +192,12 @@ def resolve_roles(authenticated, mapping):
 
     def _walk(role, path):
         if role in path:
+            # Reaching the same role twice along one path is a cycle;
+            # revisiting it through a different path is allowed.
             _fail()
         if role in order:
             return
-        if len(path) >= 2:
+        if len(path) >= MAX_DEPTH:
             _fail()
         path.add(role)
         for item in edges[role]:
@@ -196,6 +206,8 @@ def resolve_roles(authenticated, mapping):
         order.append(role)
 
     for start in authenticated["roles"]:
+        if start not in edges:
+            _fail()
         _walk(start, set())
     return {
         "state": "resolved",
@@ -228,11 +240,18 @@ def _rule(value):
 def _covers(rule, permission, keyspace, table):
     if permission != rule["permission"] and permission not in IMPLIED.get(rule["permission"], set()):
         return False
+    # All-keyspaces grant: covers every keyspace and table.
     if rule["keyspace"] is None:
         return True
     if rule["keyspace"] != keyspace:
         return False
-    return rule["table"] == table
+    # Keyspace-level grant: covers every table underneath the keyspace,
+    # including keyspace-scoped requests (table is None).
+    if rule["table"] is None:
+        return True
+    # Table-level grant matches only that one table; it never covers
+    # a whole-keyspace request.
+    return table is not None and rule["table"] == table
 
 
 def authorize(resolved, grants, request):
@@ -293,7 +312,7 @@ def audit(authorized):
     """Emit the audit record for an authorized request."""
     if authorized.get("state") != "authorized":
         return authorized
-    role_items = list(authorized["roles"])
+    role_items = sorted(authorized["roles"])
     resource = "ALL KEYSPACES"
     if authorized["keyspace"] is not None:
         resource = authorized["keyspace"]

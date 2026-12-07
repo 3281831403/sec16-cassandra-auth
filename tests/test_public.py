@@ -35,7 +35,7 @@ GRANTS = {
 
 def token(user="alice", password=PASSWORD, authzid=""):
     raw = (authzid.encode("ascii") + b"\x00" + user.encode("ascii") + b"\x00" + password.encode("ascii"))
-    return base64.b64encode(raw).decode("ascii")
+    return base64.b64encode(raw).decode("ascii").rstrip("=")
 
 
 def account(roles=("app_writer",), verifier=VERIFIER):
